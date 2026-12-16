@@ -4,7 +4,8 @@
 Recolector de precios de Albion Online → Supabase (v2: servidores, calidad, fuente).
 
 Baja de Albion Online Data Project (AODP) los precios actuales y el
-historial diario de todos los ítems activos en `tracked_items` y los guarda
+historial diario de todos los ítems activos en `tracked_items`, calcula los promedios de
+7 días (market_stats, sin guardar el historial) y los guarda
 en Supabase. Lo corre GitHub Actions cada 2 horas; también se puede correr
 a mano:
 
@@ -16,7 +17,6 @@ Variables de entorno (o archivo .env en esta carpeta o en la de arriba):
     SUPABASE_URL           https://xxxx.supabase.co
     SUPABASE_SERVICE_KEY   clave secreta (service_role / sb_secret_...)
     AODP_SERVERS           opcional: west,europe,east (por defecto lo que diga app_config.servers, o west)
-    HISTORY_RETENTION_DAYS opcional, por defecto app_config.history_retention_days o 30
 
 v2: cada fila guarda servidor, calidad y fuente. El Black Market se guarda por calidad
 (1-4) y se suma recién en las vistas; las ciudades guardan calidad 1. Requiere haber
@@ -232,8 +232,25 @@ BM_LOCATION = "Black Market"
 BM_QUALITIES = (1, 2, 3, 4)
 
 
-def history_rows(data, since, server="west", qset=frozenset(), qsince=None):
-    rows = {}
+def _round(x):
+    """Redondeo como Postgres (mitades hacia afuera), para dar lo mismo que las vistas viejas."""
+    return int(x + 0.5) if x >= 0 else -int(-x + 0.5)
+
+
+def _median(values):
+    v = sorted(values)
+    n = len(v)
+    return (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2) if n else 0
+
+
+def stats_rows(data, today, server="west", qset=frozenset(), ratio=3.0, updated_at=None):
+    """Promedios de 7 días completos (de hoy-7 a ayer, UTC) por ítem + ciudad + calidad, con las mismas reglas que tenía la
+    vista price_stats_7d: ponderado por cantidad sin los días atípicos (precio > mediana × ratio o < mediana / ratio).
+    Black Market: calidades 1-4 sumadas por día (calidad 0). Ciudades: calidad 1 y, para el equipo (qset), 2-5.
+    Reemplaza a market_history: no se guarda ningún día suelto."""
+    start = today - timedelta(days=7)
+    series = {}
+    bm = {}
     for row in data:
         quality = int(row.get("quality", 1) or 1)
         location = row.get("location")
@@ -242,32 +259,47 @@ def history_rows(data, since, server="west", qset=frozenset(), qsince=None):
                 continue
         elif quality != 1 and not (row["item_id"] in qset and 2 <= quality <= 5):
             continue
-        q_since = qsince if (location != BM_LOCATION and quality >= 2 and qsince) else since
         for point in row.get("data", []):
             try:
                 day = datetime.fromisoformat(point["timestamp"].replace("Z", "")).date()
             except Exception:
                 continue
-            if day < max(since, q_since):
+            if not (start <= day < today):
                 continue
             price = int(round(point.get("avg_price") or 0))
             count = int(point.get("item_count") or 0)
             if price <= 0:
                 continue
-            if location == BM_LOCATION and count <= 0:
-                continue
-            key = (row["item_id"], location, quality, day)
-            rows[key] = {
-                "server": server,
-                "item_id": row["item_id"],
-                "city": location,
-                "quality": quality,
-                "day": day.isoformat(),
-                "avg_price": price,
-                "item_count": count,
-                "source": SOURCE,
-            }
-    return list(rows.values())
+            if location == BM_LOCATION:
+                if count <= 0:
+                    continue
+                acc = bm.setdefault((row["item_id"], day), [0, 0])
+                acc[0] += price * count
+                acc[1] += count
+            else:
+                series.setdefault((row["item_id"], location, quality), {})[day] = (float(price), count)
+    for (item_id, day), (silver, units) in bm.items():
+        series.setdefault((item_id, BM_LOCATION, 0), {})[day] = (silver / units, units)
+    rows = []
+    for (item_id, city, quality), days in series.items():
+        pts = list(days.items())
+        med = _median([p for _d, (p, _c) in pts])
+        ok = [(d, p, c) for d, (p, c) in pts if not (p > med * ratio or p < med / ratio)]
+        units = sum(c for _d, _p, c in ok if c > 0)
+        prices = [p for _d, p, _c in ok]
+        rows.append({
+            "server": server, "item_id": item_id, "city": city, "quality": quality,
+            "days_with_data": len(pts), "outlier_days": len(pts) - len(ok),
+            "volume_7d": int(sum(c for _d, _p, c in ok)),
+            "avg_7d_weighted": _round(sum(p * c for _d, p, c in ok if c > 0) / units) if units else None,
+            "avg_7d_simple": _round(sum(prices) / len(prices)) if prices else None,
+            "min_7d": _round(min(prices)) if prices else None,
+            "max_7d": _round(max(prices)) if prices else None,
+            "median_7d": _round(med),
+            "last_day": max(days).isoformat(),
+            "updated_at": updated_at,
+        })
+    return rows
 
 
 def read_config(db):
@@ -296,7 +328,6 @@ def main():
     config = read_config(db)
     servers = [s.strip().lower() for s in (os.environ.get("AODP_SERVERS") or ",".join(config.get("servers") or ["west"])).split(",") if s.strip()]
     servers = [s for s in servers if s in AODP_HOSTS] or ["west"]
-    retention = int(os.environ.get("HISTORY_RETENTION_DAYS") or config.get("history_retention_days") or 30)
     ids = sorted(r["id"] for r in db.select_all(
         "tracked_items", {"select": "id", "active": "eq.true"}
     ))
@@ -308,7 +339,7 @@ def main():
     failed = []
     for server in servers:
         try:
-            collect(db, ids, server, AODP_HOSTS[server], retention, dry_run, config)
+            collect(db, ids, server, AODP_HOSTS[server], dry_run, config)
         except Exception as exc:
             log(f"ERROR en {server}: {exc}")
             failed.append(server)
@@ -316,7 +347,7 @@ def main():
         raise SystemExit(f"Fallaron: {', '.join(failed)}")
 
 
-def collect(db, ids, server, host, retention, dry_run, config=None):
+def collect(db, ids, server, host, dry_run, config=None):
     config = config or {}
     qset = quality_ids(ids, config)
     qdays = int(os.environ.get("QUALITY_HISTORY_DAYS") or config.get("quality_history_days") or 9)
@@ -329,23 +360,10 @@ def collect(db, ids, server, host, retention, dry_run, config=None):
         session = requests.Session()
         session.headers.update({"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
         fetched_at = datetime.now(timezone.utc).isoformat()
-        since = date.today() - timedelta(days=retention)
-        # Los días viejos del historial casi no cambian: normalmente se
-        # reescriben solo los últimos 3 días. El historial completo se guarda
-        # si la tabla está vacía, en la primera corrida del día (antes de las
-        # 02:00 UTC, para completar ítems nuevos o corridas fallidas) o con
-        # FULL_HISTORY=1.
-        full = (
-            os.environ.get("FULL_HISTORY") == "1"
-            or datetime.now(timezone.utc).hour < 2
-            or dry_run
-            or not db.has_rows("market_history", {"server": f"eq.{server}"})
-        )
-        upsert_since = since if full else date.today() - timedelta(days=3)
-        qsince = date.today() - timedelta(days=qdays)
-        log("Historial: " + ("completo" if full else "últimos 3 días"))
-        log(f"Calidades 2-5: {len(qset)} ítems de equipo · se guardan {qdays} días")
-        prices, history = [], []
+        today = datetime.now(timezone.utc).date()
+        ratio = float(config.get("outlier_ratio") or 3)
+        log(f"Calidades 2-5: {len(qset)} ítems de equipo")
+        prices, stats = [], []
         batches = range(0, len(ids), AODP_BATCH)
 
         log("Bajando precios actuales...")
@@ -363,35 +381,33 @@ def collect(db, ids, server, host, retention, dry_run, config=None):
                     log(f"  {done}/{len(ids)}")
                 time.sleep(AODP_PAUSE)
 
-        log("Bajando historial diario...")
+        log("Bajando historial diario (solo para calcular los promedios de 7 días; no se guarda)...")
         for i, n in enumerate(batches):
             batch = ids[n:n + AODP_BATCH]
             data = aodp_get(session, f"{host}/history/{','.join(batch)}.json",
                             {"locations": ",".join(LOCATIONS), "time-scale": 24})
-            history.extend(history_rows(data, upsert_since, server, qset, qsince))
+            stats.extend(stats_rows(data, today, server, qset, ratio, fetched_at))
             if i % 10 == 0:
                 log(f"  {min(n + AODP_BATCH, len(ids))}/{len(ids)}")
             time.sleep(AODP_PAUSE)
 
-        log(f"{len(prices)} filas de precios · {len(history)} filas de historial")
+        log(f"{len(prices)} filas de precios · {len(stats)} filas de promedios de 7 días")
         if dry_run:
             log("DRY-RUN: no se escribió nada en Supabase.")
             return
 
         log("Guardando en Supabase...")
         db.upsert("market_prices", prices, "server,item_id,city,quality")
-        db.upsert("market_history", history, "server,item_id,city,quality,day")
-        db.delete("market_history", {"server": f"eq.{server}", "day": f"lt.{since.isoformat()}"})
-        # calidades 2-5: retención corta (alcanza para el promedio de 7 días completos)
-        db.delete("market_history", {"server": f"eq.{server}", "quality": "gte.2",
-                                     "city": f"neq.{BM_LOCATION}", "day": f"lt.{qsince.isoformat()}"})
+        db.upsert("market_stats", stats, "server,item_id,city,quality")
+        # lo que esta corrida no actualizó ya no tiene ventas en los últimos 7 días
+        db.delete("market_stats", {"server": f"eq.{server}", "updated_at": f"lt.{fetched_at}"})
         db.delete("market_prices", {"server": f"eq.{server}", "quality": "gte.2", "city": f"neq.{BM_LOCATION}",
                                     "fetched_at": f"lt.{(datetime.now(timezone.utc) - timedelta(days=qdays)).isoformat()}"})
 
         db.update("collector_runs", {"id": run["id"]}, {
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "price_rows": len(prices),
-            "history_rows": len(history),
+            "history_rows": len(stats),
             "status": "ok",
         })
         log("LISTO.")
